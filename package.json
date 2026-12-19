@@ -2,6 +2,7 @@
   "name": "dsh-remote-file-system",
   "version": "0.3.3",
   "description": "「DSH·远程文件系统」：提供模型可见的远程文件工具 read_remote、write_remote、edit_remote，经 ssh 读写远程主机文件；并在 Web 右侧栏以 remote tab 预览远程文本，补上内置查看器只认本地文件的缺口。write_remote 只允许新建，绝无覆写分支；文件后端 RemoteFileSystem 不继承 FileSystem，仅借用 @deepseek-ai/dsh-fs 的类型词表与 FsError。标准可安装的 dsh host 与 client 插件。",
+  "homepage": "https://space.bilibili.com/497200545",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -17,7 +18,10 @@
     "type": "git",
     "url": "git+https://github.com/better-er/dsh-remote-file-system.git"
   },
-  "author": "betterer",
+  "author": {
+    "name": "better-er",
+    "url": "https://github.com/better-er"
+  },
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "main": "lib/index.js",
