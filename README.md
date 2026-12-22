@@ -98,8 +98,8 @@ node smoke/address-smoke.mjs  # 地址解析冒烟，覆盖 POSIX 与 Windows �
 
 `@deepseek-ai/dsh-fs`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-system-prompt` 版本 `0.2.0-rc.2`，`@deepseek-ai/cordis` 版本 `4.0.2`。构建必须把这些包 external，与 host 共享单一 cordis 与 `dsh-fs` 实例；否则双原型会让 `instanceof FsError` 与 `Service` 标识错位。
 
-## License
+## 许可
 
-[MIT](./LICENSE)
+本项目采用 [MITNC-1.0](./LICENSE)，允许修改、分发和商用。授权范围不包括 Anthropic 及第 2 条列明的其他主体。
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
