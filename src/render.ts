@@ -171,6 +171,12 @@ export function diffsFromMeta(meta: unknown): FileDiff[] | undefined {
   return valid ? diffs as FileDiff[] : undefined
 }
 
+/** 从回放 meta 读取补丁是否中途停止。 */
+export function stoppedFromMeta(meta: unknown): boolean {
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return false
+  return (meta as Record<string, unknown>).stopped === true
+}
+
 /** write 成功信封。 */
 export function formatWriteOutput(displayPath: string, operation: 'create' | 'update'): string {
   const verb = operation === 'create' ? 'Created' : 'Updated'

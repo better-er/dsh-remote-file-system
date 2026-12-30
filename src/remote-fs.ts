@@ -17,12 +17,15 @@ import {
 import type {
   FsEditRequest,
   FsEditOutcome,
+  FsErrorCode,
   FsInfo,
   FsTarget,
   FsVersion as FsVersionType,
   FsWriteIntent,
   FsWriteOutcome,
 } from '@deepseek-ai/dsh-fs'
+import { applyHunks } from '@deepseek-ai/dsh-fs-patch'
+import type { PatchHunk } from '@deepseek-ai/dsh-fs-patch'
 import { createHash } from 'node:crypto'
 import { b64, DEFAULT_TIMEOUT_MS, isSshTimeout, PATH_PROLOGUE, DIE_HELPER, B64_HELPER, STDIN_READ_PLACEHOLDER, sshOutcome } from './protocol.ts'
 
@@ -33,6 +36,37 @@ async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const run = prev.then(() => fn())
   TAILS.set(key, run.catch(() => {}))
   return run
+}
+
+/** 按字典序依次获取多个 targetKey 锁，避免 move 等双目标操作死锁。 */
+async function withLocks<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+  const unique = [...new Set(keys)].sort()
+  const step = (index: number): Promise<T> => {
+    const key = unique[index]
+    if (key === undefined) return fn()
+    return withLock(key, () => step(index + 1))
+  }
+  return step(0)
+}
+
+/** 远端 deleteFile 的返回：携带删除前的文本以供 diff 卡片回放。 */
+export interface RemoteDeleteOutcome {
+  before: string
+}
+
+/** 远端 moveFile 的返回：目标已写但删除源失败时保留部分结果。 */
+export type RemoteMoveOutcome =
+  | { destination: FsWriteOutcome; sourceBefore: string; sourceDeleted: true }
+  | {
+    destination: FsWriteOutcome
+    sourceBefore: string
+    sourceDeleted: false
+    sourceFailure: { code: FsErrorCode; message: string }
+  }
+
+/** lstat 返回的远端条目类型，区分符号链接与其他非普通文件。 */
+export interface RemotePathInfo {
+  type: 'file' | 'directory' | 'symlink' | 'other'
 }
 
 const ALIAS_RE = /^[A-Za-z0-9._-]+$/
@@ -127,7 +161,33 @@ export class RemoteFileSystem {
     return withLock(target.targetKey, () => this.statLocked(target))
   }
 
+  /** lstat：不跟随符号链接检查远端条目类型，缺失返回 undefined。 */
+  async lstat(target: FsTarget): Promise<RemotePathInfo | undefined> {
+    return withLock(target.targetKey, async () => {
+      const info = await this.probeLocked(target)
+      if (info === undefined) return undefined
+      return { type: info.type }
+    })
+  }
+
   private async statLocked(target: FsTarget): Promise<FsInfo | undefined> {
+    const info = await this.probeLocked(target)
+    if (info === undefined) return undefined
+    if (info.type !== 'file') {
+      return info.type === 'directory'
+        ? { version: FsVersion('dir:' + Date.now()), type: 'directory' }
+        : { version: FsVersion('other:' + Date.now()), type: 'other' }
+    }
+    return {
+      version: FsVersion('m:' + info.mtime + (info.size !== undefined ? ':' + info.size : '')),
+      type: 'file',
+      ...(info.size !== undefined ? { size: info.size } : {}),
+    }
+  }
+
+  private async probeLocked(
+    target: FsTarget,
+  ): Promise<{ type: 'file'; size?: number; mtime: string } | { type: 'directory' | 'symlink' | 'other' } | undefined> {
     const { alias, rawPath } = splitAliasPath(target.displayPath)
     const env = { RM_PATH: b64(rawPath) }
     // 存在与否与类型判定在远端一次完成，把结果打进 stdout，失败则 die
@@ -135,7 +195,7 @@ export class RemoteFileSystem {
       PATH_PROLOGUE,
       DIE_HELPER,
       'if [ ! -e "$P" ] && [ ! -L "$P" ]; then echo ABSENT; exit 0; fi',
-      'if [ -L "$P" ]; then echo OTHER; exit 0; fi',
+      'if [ -L "$P" ]; then echo SYMLINK; exit 0; fi',
       'if [ -d "$P" ]; then echo DIR; exit 0; fi',
       'if [ ! -f "$P" ]; then echo OTHER; exit 0; fi',
       'SIZE=$(wc -c < "$P" 2>/dev/null | tr -d " ")',
@@ -146,8 +206,8 @@ export class RemoteFileSystem {
       winPrologue(rawPath),
       'try {',
       '  $i = Get-Item -LiteralPath $P -Force -ErrorAction Stop',
-      "  if ($i.PSIsContainer) { 'DIR' }",
-      "  elseif ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'OTHER' }",
+      "  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'SYMLINK' }",
+      "  elseif ($i.PSIsContainer) { 'DIR' }",
       "  elseif ($i -is [IO.FileInfo]) { 'FILE:' + $i.Length + ':' + ([DateTimeOffset]$i.LastWriteTimeUtc).ToUnixTimeSeconds() }",
       "  else { 'OTHER' }",
       "} catch { 'ABSENT' }",
@@ -155,16 +215,13 @@ export class RemoteFileSystem {
     const out = await sshOutcome(alias, env, action, { timeoutMs: this.timeoutMs }, { script: winScript })
     const s = out.stdout.trim()
     if (s === 'ABSENT') return undefined
-    if (s === 'DIR') return { version: FsVersion('dir:' + Date.now()), type: 'directory' }
-    if (s === 'OTHER') return { version: FsVersion('other:' + Date.now()), type: 'other' }
+    if (s === 'SYMLINK') return { type: 'symlink' }
+    if (s === 'DIR') return { type: 'directory' }
+    if (s === 'OTHER') return { type: 'other' }
     const m = /^FILE:(\d*):(\d*)$/.exec(s)
     const size = m && m[1] !== '' ? Number(m[1]) : undefined
     const mtime = m && m[2] !== '' ? m[2] : '0'
-    return {
-      version: FsVersion('m:' + mtime + (size !== undefined ? ':' + size : '')),
-      type: 'file',
-      ...(size !== undefined ? { size } : {}),
-    }
+    return { type: 'file', ...(size !== undefined ? { size } : {}), mtime }
   }
 
   /** 读整文件 utf8。缺失归 FS_NOT_FOUND，非普通归 FS_NOT_REGULAR_FILE，超限归 FS_TOO_LARGE。 */
@@ -174,6 +231,17 @@ export class RemoteFileSystem {
       this.observed.set(target.targetKey, this.fingerprint(text))
       return text
     })
+  }
+
+  /** 只读读取整文件 utf8，不写入 observed 指纹；供补丁预检使用。 */
+  async readTextUnobserved(target: FsTarget): Promise<string> {
+    return withLock(target.targetKey, () => this.readTextLocked(target))
+  }
+
+  /** 检查目标是否曾被读取且当前文本与上次观测指纹不一致。 */
+  isStale(target: FsTarget, text: string): boolean {
+    const seen = this.observed.get(target.targetKey)
+    return seen !== undefined && seen !== this.fingerprint(text)
   }
 
   private async readTextLocked(target: FsTarget): Promise<string> {
@@ -386,5 +454,127 @@ export class RemoteFileSystem {
     let idx = text.indexOf(oldString)
     while (idx !== -1) { count++; idx = text.indexOf(oldString, idx + oldString.length) }
     return count
+  }
+
+  /** 删除远端普通文件，拒绝目录与符号链接；超时后核对是否已不存在。 */
+  private async removeFileLocked(target: FsTarget): Promise<void> {
+    const { alias, rawPath } = splitAliasPath(target.displayPath)
+    const env = { RM_PATH: b64(rawPath) }
+    const action = [
+      PATH_PROLOGUE,
+      DIE_HELPER,
+      'if [ ! -e "$P" ] && [ ! -L "$P" ]; then die FS_NOT_FOUND 文件不存在; exit 0; fi',
+      'if [ -L "$P" ] || [ -d "$P" ] || [ ! -f "$P" ]; then die FS_NOT_REGULAR_FILE 目标不是普通文件; exit 0; fi',
+      'rm -- "$P" 2>/dev/null || die FS_IO_ERROR 删除文件失败',
+      'echo OK',
+    ].join('\n')
+    const winScript = [
+      winPrologue(rawPath),
+      "if (-not (Test-Path -LiteralPath $P)) { Die 'FS_NOT_FOUND' '文件不存在'; exit 0 }",
+      '$i = Get-Item -LiteralPath $P -Force -ErrorAction Stop',
+      "if ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Die 'FS_NOT_REGULAR_FILE' '目标不是普通文件'; exit 0 }",
+      'try {',
+      '  Remove-Item -LiteralPath $P -Force -ErrorAction Stop',
+      '} catch [System.UnauthorizedAccessException] {',
+      "  Die 'FS_PERMISSION_DENIED' '没有权限'; exit 0",
+      '} catch {',
+      "  Die 'FS_IO_ERROR' $_.Exception.Message; exit 0",
+      '}',
+      "'OK'",
+    ].join('\n')
+    try {
+      await sshOutcome(alias, env, action, { timeoutMs: this.timeoutMs }, { script: winScript })
+    } catch (error) {
+      if (!isSshTimeout(error)) throw error
+      const after = await this.probeLocked(target)
+      if (after !== undefined) throw error
+    }
+  }
+
+  /** 按 hunk 补丁更新远端文本文件：读原文、核对指纹、套用 hunk、写回。 */
+  async patchText(target: FsTarget, hunks: readonly PatchHunk[]): Promise<FsEditOutcome> {
+    return withLock(target.targetKey, async () => {
+      const beforeRaw = await this.readTextLocked(target)
+      if (beforeRaw.includes('\0')) {
+        throw new FsError('目标包含 NUL 字节，不是纯文本文件：' + target.displayPath, 'FS_NOT_TEXT')
+      }
+      if (this.isStale(target, beforeRaw)) {
+        throw new FsError('文件在读取后已被修改，请先重新读取再应用补丁', 'FS_STALE_VERSION')
+      }
+      const before = beforeRaw.replace(/\r\n/g, '\n')
+      const applied = applyHunks(before, hunks)
+      if (!applied.ok) {
+        const first = applied.failure.pattern.slice(0, 1).join('')
+        const chars = Array.from(first)
+        const preview = chars.length > 80 ? chars.slice(0, 80).join('') + '…' : first
+        throw new FsError(
+          'cannot patch "' + target.displayPath + '": hunk at patch line ' + applied.failure.hunkLineNumber
+            + ' ' + applied.failure.stage + ' does not match — ' + preview,
+          'FS_PATCH_MISMATCH',
+        )
+      }
+      await this.writeReplaced(target, applied.after)
+      this.observed.set(target.targetKey, this.fingerprint(applied.after))
+      return { version: FsVersion('p:' + Date.now()), before, after: applied.after }
+    })
+  }
+
+  /** 删除远端文本文件并返回删除前内容，供补丁卡片回放。 */
+  async deleteFile(target: FsTarget): Promise<RemoteDeleteOutcome> {
+    return withLock(target.targetKey, async () => {
+      const info = await this.probeLocked(target)
+      if (info === undefined) throw new FsError('文件不存在：' + target.displayPath, 'FS_NOT_FOUND')
+      if (info.type !== 'file') throw new FsError('目标不是普通文件：' + target.displayPath, 'FS_NOT_REGULAR_FILE')
+      const beforeRaw = await this.readTextLocked(target)
+      if (this.isStale(target, beforeRaw)) {
+        throw new FsError('文件在读取后已被修改，请先重新读取再删除', 'FS_STALE_VERSION')
+      }
+      await this.removeFileLocked(target)
+      this.observed.delete(target.targetKey)
+      return { before: beforeRaw.replace(/\r\n/g, '\n') }
+    })
+  }
+
+  /** 应用 hunk 并移动到新目标；目标遵循仅新建语义，写完目标后再删源文件。 */
+  async moveFile(source: FsTarget, destination: FsTarget, hunks: readonly PatchHunk[]): Promise<RemoteMoveOutcome> {
+    if (source.targetKey === destination.targetKey) {
+      throw new FsError('cannot move "' + source.displayPath + '" to itself', 'FS_SAME_TARGET')
+    }
+    return withLocks([source.targetKey, destination.targetKey], async () => {
+      const beforeRaw = await this.readTextLocked(source)
+      if (beforeRaw.includes('\0')) {
+        throw new FsError('目标包含 NUL 字节，不是纯文本文件：' + source.displayPath, 'FS_NOT_TEXT')
+      }
+      if (this.isStale(source, beforeRaw)) {
+        throw new FsError('文件在读取后已被修改，请先重新读取再移动', 'FS_STALE_VERSION')
+      }
+      const before = beforeRaw.replace(/\r\n/g, '\n')
+      const applied = applyHunks(before, hunks)
+      if (!applied.ok) {
+        const first = applied.failure.pattern.slice(0, 1).join('')
+        const chars = Array.from(first)
+        const preview = chars.length > 80 ? chars.slice(0, 80).join('') + '…' : first
+        throw new FsError(
+          'cannot patch "' + source.displayPath + '": hunk at patch line ' + applied.failure.hunkLineNumber
+            + ' ' + applied.failure.stage + ' does not match — ' + preview,
+          'FS_PATCH_MISMATCH',
+        )
+      }
+      const destOutcome = await this.writeTextLocked(destination, applied.after, { kind: 'createIfAbsent' })
+      try {
+        await this.removeFileLocked(source)
+        this.observed.delete(source.targetKey)
+        return { destination: destOutcome, sourceBefore: before, sourceDeleted: true }
+      } catch (error) {
+        if (!(error instanceof FsError)) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        return {
+          destination: destOutcome,
+          sourceBefore: before,
+          sourceDeleted: false,
+          sourceFailure: { code: error.code, message },
+        }
+      }
+    })
   }
 }

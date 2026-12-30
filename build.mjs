@@ -34,6 +34,7 @@ const hostOptions = {
   external: [
     '@deepseek-ai/cordis',
     '@deepseek-ai/dsh-fs',
+    '@deepseek-ai/dsh-llm',
     '@deepseek-ai/dsh-system-prompt',
     '@deepseek-ai/dsh-tools',
   ],
