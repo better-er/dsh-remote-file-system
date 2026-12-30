@@ -1,7 +1,7 @@
 /**
  * dsh-remote-file-system — host 半身入口。
  *
- * 职责：实例化 RemoteFileSystem 即 ssh 后端，注册 read_remote、write_remote、edit_remote 三个模型可见工具，并为各工具注册等价的 systemPrompt 引导节。
+ * 职责：实例化 RemoteFileSystem 即 ssh 后端，注册 read_remote、write_remote、edit_remote、apply_patch_remote 四个模型可见工具，并为各工具注册等价的 systemPrompt 引导节。
  *
  * 加载形态：组合包 bundle，cordis.patch.yml 插进 profile。官方 @deepseek-ai/* 依赖保持 external，与 host 共享同一份 cordis 与 dsh-fs 实例。
  */
@@ -12,6 +12,7 @@ import { DEFAULT_TIMEOUT_MS } from './protocol.ts'
 import { createReadRemoteTool } from './read.ts'
 import { createWriteRemoteTool } from './write.ts'
 import { createEditRemoteTool } from './edit.ts'
+import { createApplyPatchRemoteTool } from './apply-patch.ts'
 import { mountRpcChannel } from './rpc-channel.ts'
 import { handleRemoteRpc } from './rpc.ts'
 
@@ -62,11 +63,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     order: ctx.systemPrompt.getSectionOrder('TOOL_EDIT'),
     text: 'Use edit_remote for targeted literal changes to an existing remote text file. It replaces literal old_string with new_string; by default old_string must appear exactly once.',
   })
+  ctx.systemPrompt.section({
+    name: 'tool:apply_patch_remote',
+    order: ctx.systemPrompt.getSectionOrder('TOOL_APPLY_PATCH'),
+    text: 'Prefer apply_patch_remote over separate edit_remote calls for changes across remote files or separated regions. Every path uses alias:path form. The whole patch is checked first and a rejected patch changes nothing; once applying starts, operations run in order, stop at the first failure, and are not rolled back.',
+  })
 
-  // 注册三个工具。defineTool 纯函数返回对象，ctx.tools.register 副作用注册。
+  // 注册四个工具。defineTool 纯函数返回对象，ctx.tools.register 副作用注册。
   ctx.tools.register(createReadRemoteTool(fs))
   ctx.tools.register(createWriteRemoteTool(fs))
   ctx.tools.register(createEditRemoteTool(fs))
+  ctx.tools.register(createApplyPatchRemoteTool(fs))
 
   // 浏览器半身经这条自注册通道读取远端文本，供右侧栏预览。
   mountRpcChannel(ctx, '/remote-file-system', (endpoint, payload) => handleRemoteRpc(fs, endpoint, payload))

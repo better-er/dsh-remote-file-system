@@ -1,6 +1,6 @@
 # DSH·远程文件系统
 
-模型可见的远程文件工具 `read_remote`、`write_remote`、`edit_remote`，经 ssh 读写远程主机文件；并在 Web 右侧栏以 `remote` tab 预览远程文本。标准可安装的 dsh host 与 client 插件。
+模型可见的远程文件工具 `read_remote`、`write_remote`、`edit_remote`、`apply_patch_remote`，经 ssh 读写与补丁修改远程主机文件；并在 Web 右侧栏以 `remote` tab 预览远程文本。标准可安装的 dsh host 与 client 插件。
 
 ## 引言
 
@@ -17,8 +17,9 @@ DSH 只有本地文件系统的读写能力，而读写远程文件只能用 Pow
 | `read_remote` | 读远端 UTF-8 文本，行号分页 | offset、limit、totalLines，与原生 read 一致 |
 | `write_remote` | 远端新建文件 | 只允许新建，目标已存在即拒绝，绝无覆写分支 |
 | `edit_remote` | 远端字面替换 | 唯一匹配，多现拒绝，未命中报错；支持 replace_all |
+| `apply_patch_remote` | 远端多文件补丁 | 语法与官方 `apply_patch` 一致，支持新增、更新、删除与移动；全量预检零写入拒绝，新增与移动目标仅新建 |
 
-`read_remote` 只接受有效 UTF-8，读到非文本报 `FS_NOT_TEXT`。`edit_remote` 会核对上一次读取的内容指纹，读完之后文件被外部改过时报 `FS_STALE_VERSION`，需要重新读取再编辑。
+`read_remote` 只接受有效 UTF-8，读到非文本报 `FS_NOT_TEXT`。`edit_remote` 与 `apply_patch_remote` 会核对上一次读取的内容指纹，读完之后文件被外部改过时报 `FS_STALE_VERSION`，需要重新读取再修改。
 
 单条 ssh 命令的总超时默认 60 秒，可用插件配置 `timeoutMs` 调整。写入超时后先核对远端内容的 sha256，等于本次写入文本就按成功返回，避免「实际写进去了却报超时」；核对不一致才报错。
 
@@ -92,11 +93,12 @@ node smoke/verify.mjs     # 手动组装最小 cordis 组合，对 wsl 冒烟三
 node smoke/remote-win-smoke.mjs  # 对 Windows 远端的 stat/read/edit/write 冒烟
 node smoke/rpc-smoke.mjs  # 对源码的 RPC 通道做信封级冒烟，不依赖 @deepseek-ai 包
 node smoke/address-smoke.mjs  # 地址解析冒烟，覆盖 POSIX 与 Windows 盘符路径
+node smoke/patch-smoke.mjs  # 远程补丁与守卫、diff 兼容回归冒烟
 ```
 
 ## 依赖与构建注意
 
-`@deepseek-ai/dsh-fs`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-system-prompt` 版本 `0.2.0-rc.2`，`@deepseek-ai/cordis` 版本 `4.0.2`。构建必须把这些包 external，与 host 共享单一 cordis 与 `dsh-fs` 实例；否则双原型会让 `instanceof FsError` 与 `Service` 标识错位。
+`@deepseek-ai/dsh-fs`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-system-prompt`、`@deepseek-ai/dsh-fs-patch` 版本 `0.4.0-rc.1`，`@deepseek-ai/cordis` 版本 `4.3.0`。构建必须把 `cordis`、`dsh-fs`、`dsh-llm`、`dsh-tools`、`dsh-system-prompt` 保持 external，与 host 共享单一实例；否则双原型会让 `instanceof FsError`、`instanceof HarnessError` 与 `Service` 标识错位。
 
 ## 许可
 
